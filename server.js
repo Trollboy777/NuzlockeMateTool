@@ -154,7 +154,7 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
         !/\bcaught\b/.test(normUserMsg);
 
     const isMissedWildEncounter =
-        /\b(?:fled|ran away|knocked out|ko'?d|killed|missed|failed)\b/.test(normUserMsg) &&
+        /\b(?:fled|flee|ran away|escaped|got away|knocked out|ko'?d|killed|missed|failed)\b/.test(normUserMsg) &&
         !/\bcaught\b/.test(normUserMsg);
 
     const hasCatchOrEncounterIntent =
@@ -270,7 +270,7 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
     }
 
     // 2. Gemiste encounters verwerken
-    if (Array.isArray(updates.missed_encounters)) {
+    if (Array.isArray(updates.missed_encounters) && !isCatchQuestion && isMissedWildEncounter) {
         for (const item of updates.missed_encounters) {
             if (!item?.location) continue;
             const cleanLocation = normalizeLocationName(item.location);
@@ -670,6 +670,72 @@ function findPokemonEntryByName(pokemonName) {
     return null;
 }
 
+function getEvolutionRoot(speciesName) {
+    let entry = findPokemonEntryByName(speciesName);
+    let rootName = entry ? entry.name : String(speciesName);
+    const seen = new Set();
+
+    while (entry?.evolution?.from && !seen.has(entry.name)) {
+        seen.add(entry.name);
+        rootName = entry.evolution.from;
+        entry = findPokemonEntryByName(entry.evolution.from);
+    }
+
+    return normalizeText(rootName);
+}
+
+function getCaughtFamilies(state) {
+    const families = new Map();
+    const add = (species, where) => {
+        if (!species) return;
+        const root = getEvolutionRoot(species);
+        if (!families.has(root)) families.set(root, { species, where });
+    };
+
+    Object.entries(state.encounters || {}).forEach(([location, info]) => {
+        if (info?.status === 'caught') {
+            add(info.species, location === 'Starter' ? 'as our starter' : `on ${location}`);
+        }
+    });
+    [...state.team, ...state.box, ...state.graveyard].forEach(p => add(p.species, 'in our run'));
+
+    return families;
+}
+
+function answerCatchQuestion(userMessage, state) {
+    const normalized = normalizeText(userMessage);
+    const asksCatch =
+        /\b(?:should|can|could|may|do|would)\s+i\s+(?:catch|capture)\b/.test(normalized) ||
+        (userMessage.includes('?') && /\bcatch\b/.test(normalized));
+
+    if (!asksCatch || /\bcaught\b/.test(normalized)) return null;
+
+    // 1) Route is al gebruikt
+    const lockedKey = findMentionedOccupiedLocation(userMessage, state.encounters);
+    if (lockedKey) {
+        const info = state.encounters[lockedKey];
+        return {
+            reply: `Hold on! Under Nuzlocke rules, we already had our encounter on ${lockedKey} (${info.species}, ${info.status}), so we cannot catch another Pokémon there.`,
+            emotion: 'worried'
+        };
+    }
+
+    // 2) Dupe: soort of evolutielijn al gevangen
+    const mentioned = findPokemon(userMessage)[0];
+    if (!mentioned) return null;
+
+    const owned = getCaughtFamilies(state).get(getEvolutionRoot(mentioned.name));
+    if (!owned) return null;
+
+    const routeMatch = normalizeLocationName(userMessage).match(/\bRoute \d+\b/);
+    const routeText = routeMatch ? ` on ${routeMatch[0]}` : '';
+
+    return {
+        reply: `Good news: under the Dupes Clause this ${mentioned.name} does not count as our encounter${routeText}, because we already caught ${owned.species} ${owned.where}. Skip it and keep looking for a different Pokémon.`,
+        emotion: 'happy'
+    };
+}
+
 function resolvePokemonTypes(pokemonName, explicitTypes) {
     if (Array.isArray(explicitTypes) && explicitTypes.length > 0) {
         return explicitTypes;
@@ -831,6 +897,10 @@ function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
         });
     });
 
+    const playerRosterSummary = party
+        .map(m => `${m.nickname} (${m.species}, Lv.${m.level})`)
+        .join(', ');
+
     const lines = party.map(member => {
         const types = resolvePokemonTypes(member.species);
         const abilities = resolvePokemonAbilities(member.species);
@@ -842,7 +912,7 @@ function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
             if (diff <= -4) {
                 levelStatus = ` | DO NOT USE IN BATTLE YET: SEVERELY UNDERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel} — will get OHKO'd, must train first!)`;
             } else if (diff >= 5) {
-                levelStatus = ` | LEVEL NOTE: OVERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel})`;
+                levelStatus = ` | LEVEL ADVANTAGE: OVERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel} — easily outlevels the opponent's team)`;
             }
         }
 
@@ -867,9 +937,12 @@ function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
     });
 
     return `PLAYER ACTIVE PARTY TYPE & LEVEL ANALYSIS (calculated by backend — authoritative):
+PLAYER'S OWN TEAM (the ONLY Pokemon the player owns): ${playerRosterSummary}
+
 ${lines.join('\n')}
 
 IMPORTANT:
+- ONLY recommend using or training Pokemon from PLAYER'S OWN TEAM listed above. NEVER tell the player to train or use the opponent's Pokemon!
 - Use ONLY the exact multipliers above when describing type effectiveness for the player's team.
 - A 1x multiplier is NEUTRAL (neither super effective nor resisted — never call 1x "strong" or "weak").
 - If any party member is marked UNDERLEVELED, explicitly warn the player NOT to send it into battle at its current level and advise training it first.`;
@@ -1122,7 +1195,7 @@ function findBossTrainers(prompt) {
     return matches;
 }
 
-function findRegularTrainers(prompt) {
+function findRegularTrainers(prompt, allowLocationFallback = false) {
     const normalizedPrompt = normalizeText(prompt);
     if (!normalizedPrompt) return [];
 
@@ -1157,14 +1230,17 @@ function findRegularTrainers(prompt) {
     });
 
     if (nameMatches.length > 0) {
-        return nameMatches;
+        return nameMatches.slice(0, 3);
     }
 
-    // Als er geen naam matcht, zoeken we op locatie (eveneens met woordgrenzen).
-    return relevantTrainers.filter(trainer => {
-        const location = normalizeText(trainer.location || '');
-        return location && new RegExp(`\\b${escapeRegExp(location)}\\b`).test(normalizedPrompt);
-    });
+    if (!allowLocationFallback) return [];
+
+    return relevantTrainers
+        .filter(trainer => {
+            const location = normalizeText(trainer.location || '');
+            return location && new RegExp(`\\b${escapeRegExp(location)}\\b`).test(normalizedPrompt);
+        })
+        .slice(0, 3);
 }
 
 function formatRegularTrainer(trainer) {
@@ -1506,7 +1582,7 @@ function buildMoveDetailsContext(prompt, opponentTeams = []) {
         return `- ${m.name} (${m.type}, ${m.category} | ${powerText} | ${accText} | PP: ${m.pp ?? '?'}${prioText}): ${m.effect}`;
     });
 
-    return `VERIFIED GENERATION III MOVE DATA:\n${lines.join('\n')}`;
+    return `VERIFIED GENERATION III MOVE DATA:\n${lines.join('\n')}\n\nIMPORTANT: Describe move effects strictly using the verified data above; never invent accuracy or status effects.`;
 }
 
 function buildEvIvContext(prompt) {
@@ -1817,7 +1893,7 @@ function buildPokemonContext(prompt) {
     const requestedLevel = detectLevelInPrompt(prompt);
     const requestedNatures = detectNaturesInPrompt(prompt);
     const activeNature = requestedNatures.length === 1 ? requestedNatures[0] : null;
-
+    const wantsMoves = /\b(moves?|learn|learnset|tm|hm|tutor|teach)\b/i.test(prompt);
     if (found.length > 0) {
         const shown = found.slice(0, MAX_POKEMON_IN_CONTEXT);
 
@@ -1865,7 +1941,7 @@ function buildPokemonContext(prompt) {
                 `Evolution: ${describeEvolution(entry)}`,
                 `Defensive type matchups (calculated by the backend including ability modifiers): ${summarizeTypeMatchups(types, abilities)}`,
                 `How to obtain in Emerald:\n${describeAvailability(entry)}`,
-                `Move learnset: ${describeMoves(entry)}`
+                `Move learnset: ${wantsMoves ? describeMoves(entry) : 'Not requested for this question. Do not guess moves.'}`
             );
 
             return blockLines.join('\n');
@@ -1923,7 +1999,7 @@ function buildContext(prompt, options = {}) {
     );
 
     // Gym-voortgang automatisch uit de JSON halen
-    if (gyms.length > 0) {
+    if (gyms.length > 0 && /\b(gyms?|badges?|leaders?)\b/i.test(prompt)) {
         const firstGym = gyms[0];
         const finalGym = gyms[gyms.length - 1];
 
@@ -2146,7 +2222,8 @@ ${typeMatchupsText}`;
     }
 
     // Specifieke reguliere trainers toevoegen
-    const foundRegularTrainers = findRegularTrainers(prompt);
+    const wantsTrainerInfo = /\b(trainers?|battle|fight|beat|rematch|opponents?|grunts?)\b/i.test(prompt);
+    const foundRegularTrainers = findRegularTrainers(prompt, wantsTrainerInfo);
 
     if (foundRegularTrainers.length > 0) {
         foundRegularTrainers.forEach(t => activeOpponentTeams.push(t.team || []));
@@ -2411,6 +2488,7 @@ RUN STATE EXTRACTION RULES (CRITICAL — ALWAYS UPDATE ACCURATELY):
 - Starter Pokémon: When the player chooses a starter (e.g. Mudkip, Torchic, Treecko), add it to "catches" with location "Starter" and level 5.
 - Wild/Gift Catches: When the player catches a Pokémon (e.g. "my encounter in route 101 is poochyena"), add it to "catches" with species, nickname (ONLY if the player explicitly gave one; otherwise leave nickname empty "" — NEVER write placeholders like "To be named"), and location (e.g. "Route 101").
 - Locked Routes: Every location listed in LOGGED ROUTE ENCOUNTERS is permanently locked — whether its status is "caught" OR "missed". If the player tries to catch another Pokémon on a locked route, do NOT add it to "catches" and gently remind them that the route's single Nuzlocke encounter was already used. ONLY mention route locks when the player talks about catching or encountering a Pokémon on a location — NEVER bring up routes during evolutions, level-ups, nicknames, or battle advice.
+- Dupes Clause: If the player meets a wild Pokémon whose species or evolution line was already caught (see ACTIVE PARTY, PC BOX, GRAVEYARD and the "caught" entries in LOGGED ROUTE ENCOUNTERS), it does NOT use up that route's encounter. Tell the player they can skip it and look for a different Pokémon. NEVER add it to "missed_encounters" and NEVER say a route's encounter is used unless that route is listed in LOGGED ROUTE ENCOUNTERS.
 - Nicknames: When the player names an existing Pokémon in a follow-up message (e.g. "I called it Skipper"), add it to "nicknames" with its species and new nickname.
 - Deaths: When the player says ANY Pokémon died, fainted, or was lost (e.g. "Fang just died to a crit"), you MUST add it to "deaths" with its nickname, species (check ACTIVE PARTY above), and cause. Only include a move name in "cause" if the player explicitly mentioned it (otherwise write e.g. "Critical hit" or "Fainted in battle").
 - Never recommend using a Pokémon listed in GRAVEYARD.
@@ -2810,6 +2888,16 @@ app.post('/chat', async (req, res) => {
             });
         }
 
+        const catchAnswer = answerCatchQuestion(lastMessage.content, runState);
+        if (catchAnswer) {
+            return res.json({
+                reply: catchAnswer.reply,
+                emotion: catchAnswer.emotion,
+                run_updates: {},
+                runState
+            });
+        }
+
         const knowledgeAnswer = buildKnowledgeAnswer(lastMessage.content, messages);
 
         if (knowledgeAnswer) {
@@ -2861,6 +2949,16 @@ app.post('/chat', async (req, res) => {
         }
 
         const data = await response.json();
+
+        console.log('OLLAMA TIMING', {
+            done_reason: data.done_reason,
+            load_s: (data.load_duration / 1e9).toFixed(1),
+            prompt_tokens: data.prompt_eval_count,
+            prompt_s: (data.prompt_eval_duration / 1e9).toFixed(1),
+            gen_tokens: data.eval_count,
+            gen_s: (data.eval_duration / 1e9).toFixed(1),
+            tok_per_s: (data.eval_count / (data.eval_duration / 1e9)).toFixed(1)
+        });
         const rawContent = data.message?.content;
 
         if (typeof rawContent !== 'string' || !rawContent.trim()) {

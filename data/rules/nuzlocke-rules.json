@@ -5,7 +5,8 @@
     "Any Pokemon that faints is considered dead and must be released or permanently boxed in the PC.",
     "You may only catch the very first wild Pokemon encountered in each new route or area.",
     "All caught Pokemon must be nicknamed to build an emotional bond.",
-    "Standard Nuzlocke does NOT enforce level caps and allows using healing items in battle unless the player chooses optional Hardcore rules."
+    "Standard Nuzlocke does NOT enforce level caps and allows using healing items in battle unless the player chooses optional Hardcore rules.",
+    "Dupes Clause: if the first wild Pokemon you meet in an area is a species (or evolution line) you have already caught, it does not count as your encounter for that area. Skip it and keep looking for a different species."
   ],
   "variants": {
     "standard": {
@@ -14,7 +15,8 @@
         "Any Pokemon that faints is considered dead and must be released or permanently boxed in the PC.",
         "You may only catch the very first wild Pokemon encountered in each new route or area.",
         "All caught Pokemon must be nicknamed to build an emotional bond.",
-        "No level caps or in-battle item bans apply by default."
+        "No level caps or in-battle item bans apply by default.",
+        "Dupes Clause: if the first wild Pokemon you meet in an area is a species (or evolution line) you have already caught, it does not count as your encounter for that area. Skip it and keep looking for a different species."
       ]
     },
     "hardcore": {
@@ -27,7 +29,8 @@
         "Battle style must be set to SET mode.",
         "Gym Level Cap: Your Pokemon cannot exceed the highest level of the next Gym Leader's Pokemon before challenging that Gym.",
         "Elite Four Level Cap: Before entering the Elite Four, your Pokemon cannot exceed level 55 (Drake's highest-level Pokemon). This cap applies to all four Elite Four battles.",
-        "Champion Level Cap: Before challenging Champion Wallace, your Pokemon cannot exceed level 58."
+        "Champion Level Cap: Before challenging Champion Wallace, your Pokemon cannot exceed level 58.",
+        "Dupes Clause: if the first wild Pokemon you meet in an area is a species (or evolution line) you have already caught, it does not count as your encounter for that area. Skip it and keep looking for a different species."
       ]
     }
   },
