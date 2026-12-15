@@ -11,7 +11,7 @@ const PORT = 3000;
 const OLLAMA_URL = 'http://localhost:11434/api/chat';
 const OLLAMA_MODEL = 'qwen3:8b';
 const NUM_CTX = 8192;             // contextvenster van het model (tokens)
-const NUM_PREDICT = 2500;         // max. gegenereerde tokens (thinking telt mee)
+const NUM_PREDICT = 4096;         // max. gegenereerde tokens (thinking telt mee)
 const MAX_HISTORY_MESSAGES = 8;   // aantal eerdere chatberichten dat we meesturen
 const MAX_POKEMON_IN_CONTEXT = 4; // max. aantal Pokémon-blokken per vraag
 const MAX_BOSS_BATTLES = 4;       // max. aantal boss-gevechten tegelijk in context
@@ -36,6 +36,475 @@ const nationalDexPath = path.join(__dirname, 'data', 'pokemon', 'pokemon-nationa
 const moveDetailsPath = path.join(__dirname, 'data', 'pokemon', 'emerald-move-details.json');
 const evYieldsPath = path.join(__dirname, 'data', 'pokemon', 'emerald-ev-yields.json');
 const itemsPath = path.join(__dirname, 'data', 'items', 'emerald-items.json');
+
+const runStatePath = path.join(__dirname, 'data', 'run-state.json');
+
+const ALLOWED_EMOTIONS = [
+    'neutral',
+    'happy',
+    'thinking',
+    'worried',
+    'sad',
+    'excited',
+    'serious'
+];
+
+const DEFAULT_RUN_STATE = {
+    game: 'Pokémon Emerald',
+    ruleset: 'standard',
+    avatar: 'trainer',
+    badges: [],
+    team: [],       // max 6: { nickname, species, level }
+    box: [],        // { nickname, species, level }
+    encounters: {}, // { "Route 101": { species, status: "caught" | "missed" } }
+    graveyard: [],  // { nickname, species, level, cause, date }
+    updatedAt: null
+};
+
+function normalizeLocationName(rawLocation) {
+    return String(rawLocation || '')
+        .trim()
+        .replace(/\brt\.?\s*(\d+)\b/gi, 'Route $1')
+        .replace(/\broute\s*(\d+)\b/gi, 'Route $1')
+        .replace(/\s{2,}/g, ' ');
+}
+
+function findExistingEncounterKey(encounters, rawLocation) {
+    const normalizedTarget = normalizeText(normalizeLocationName(rawLocation));
+    if (!normalizedTarget) return null;
+    return Object.keys(encounters).find(
+        k => normalizeText(normalizeLocationName(k)) === normalizedTarget
+    ) || null;
+}
+
+function findMentionedOccupiedLocation(userMessage, encounters) {
+    const normMsg = normalizeText(normalizeLocationName(userMessage));
+    if (!normMsg) return null;
+    return Object.keys(encounters).find(k => {
+        const normKey = normalizeText(normalizeLocationName(k));
+        return normKey && new RegExp(`\\b${escapeRegExp(normKey)}\\b`).test(normMsg);
+    }) || null;
+}
+
+function loadRunState() {
+    try {
+        if (!fs.existsSync(runStatePath)) {
+            return structuredClone(DEFAULT_RUN_STATE);
+        }
+        const saved = JSON.parse(fs.readFileSync(runStatePath, 'utf8'));
+        const cleanBadges = Array.isArray(saved.badges)
+            ? saved.badges.filter(b =>
+                VALID_HOENN_BADGES.some(valid => normalizeText(valid) === normalizeText(b || ''))
+            )
+            : [];
+
+        return {
+            ...structuredClone(DEFAULT_RUN_STATE),
+            ...saved,
+            badges: cleanBadges,
+            team: Array.isArray(saved.team) ? saved.team : [],
+            box: Array.isArray(saved.box) ? saved.box : [],
+            encounters: saved.encounters && typeof saved.encounters === 'object' ? saved.encounters : {},
+            graveyard: Array.isArray(saved.graveyard) ? saved.graveyard : []
+        };
+    } catch (error) {
+        console.error('Fout bij het laden van run-state.json:', error.message);
+        return structuredClone(DEFAULT_RUN_STATE);
+    }
+}
+
+function saveRunState(state) {
+    try {
+        fs.mkdirSync(path.dirname(runStatePath), { recursive: true });
+        state.updatedAt = new Date().toISOString();
+        fs.writeFileSync(runStatePath, JSON.stringify(state, null, 2), 'utf8');
+    } catch (error) {
+        console.error('Fout bij het opslaan van run-state.json:', error.message);
+    }
+}
+
+const VALID_HOENN_BADGES = [
+    'Stone Badge',
+    'Knuckle Badge',
+    'Dynamo Badge',
+    'Heat Badge',
+    'Balance Badge',
+    'Feather Badge',
+    'Mind Badge',
+    'Rain Badge'
+];
+function applyRunUpdates(state, updates = {}, userMessage = '') {
+    if (!updates || typeof updates !== 'object') return state;
+
+    const PLACEHOLDER_NICKNAMES = new Set([
+        'to be named',
+        'unnamed',
+        'no nickname',
+        'none',
+        'n/a',
+        'unknown',
+        'tbd'
+    ]);
+
+    let blockedEncounterInfo = null;
+
+    const normUserMsg = normalizeText(userMessage);
+    const isCatchQuestion =
+        (userMessage.includes('?') || /\b(?:should|can|could|do|would)\s+i\s+catch\b/.test(normUserMsg)) &&
+        !/\bcaught\b/.test(normUserMsg);
+
+    const isMissedWildEncounter =
+        /\b(?:fled|ran away|knocked out|ko'?d|killed|missed|failed)\b/.test(normUserMsg) &&
+        !/\bcaught\b/.test(normUserMsg);
+
+    const hasCatchOrEncounterIntent =
+        /\b(?:caught|catch|encounter|starter)\b/.test(normUserMsg);
+
+    const occupiedLocationInMessage = findMentionedOccupiedLocation(userMessage, state.encounters);
+    let blockedDuplicateRoute = false;
+
+    if (updates.ruleset === 'hardcore' || updates.ruleset === 'standard') {
+        state.ruleset = updates.ruleset;
+    }
+
+    const incomingDeaths = Array.isArray(updates.deaths) ? updates.deaths : [];
+    const deathCausesText = normalizeText(
+        incomingDeaths.map(d => `${d?.cause || ''} ${d?.killer || ''}`).join(' ')
+    );
+
+    const incomingEvolutions = Array.isArray(updates.evolutions) ? updates.evolutions : [];
+    const evolvedToSet = new Set(
+        incomingEvolutions
+            .map(e => {
+                if (!e?.to_species) return '';
+                const dex = findPokemonEntryByName(e.to_species);
+                return normalizeText(dex ? dex.name : e.to_species);
+            })
+            .filter(Boolean)
+    );
+    const isEvolutionMessage = /\bevolv(?:ed|es|ing)\b/.test(normUserMsg);
+
+    // 1. Nieuwe vangsten & starters verwerken (nooit bij een vraag, gemiste encounter of al bezette route)
+    if (Array.isArray(updates.catches) && !isCatchQuestion && !isMissedWildEncounter) {
+        for (const item of updates.catches) {
+            if (!item?.species) continue;
+
+            const dexEntry = findPokemonEntryByName(item.species);
+            const species = dexEntry ? dexEntry.name : String(item.species).trim();
+            const normSpecies = normalizeText(species);
+
+            if (incomingDeaths.length > 0 && deathCausesText.includes(normSpecies)) {
+                continue;
+            }
+
+            if (evolvedToSet.has(normSpecies) || (isEvolutionMessage && !/\bcaught\b/.test(normUserMsg))) {
+                continue;
+            }
+
+            if (normUserMsg && !normUserMsg.includes(normSpecies)) {
+                continue;
+            }
+
+            const rawLocation = item.location ? normalizeLocationName(item.location) : null;
+
+            // Als de speler een route noemt die al in encounters staat (caught OF missed), blokkeer direct
+            if (!rawLocation && occupiedLocationInMessage) {
+                blockedDuplicateRoute = true;
+                blockedEncounterInfo = {
+                    location: occupiedLocationInMessage,
+                    ...state.encounters[occupiedLocationInMessage]
+                };
+                continue;
+            }
+
+            if (rawLocation) {
+                const existingKey = findExistingEncounterKey(state.encounters, rawLocation);
+
+                // Nuzlocke-regel: 1 encounter per locatie — nooit overschrijven of toevoegen!
+                if (existingKey) {
+                    blockedDuplicateRoute = true;
+                    blockedEncounterInfo = {
+                        location: existingKey,
+                        ...state.encounters[existingKey]
+                    };
+                    continue;
+                }
+
+                state.encounters[rawLocation] = { species, status: 'caught' };
+            }
+
+            const rawNickname = item.nickname || item.name;
+            const trimmedNick = rawNickname ? String(rawNickname).trim() : '';
+            const nickname = trimmedNick && !PLACEHOLDER_NICKNAMES.has(normalizeText(trimmedNick))
+                ? trimmedNick
+                : species;
+            const level = Number(item.level) || 5;
+            const allOwned = [...state.team, ...state.box];
+
+            const unnicknamedSameSpecies = allOwned.find(
+                p => normalizeText(p.species) === normSpecies &&
+                    normalizeText(p.nickname) === normalizeText(p.species)
+            );
+
+            if (unnicknamedSameSpecies) {
+                if (normalizeText(nickname) !== normSpecies) {
+                    unnicknamedSameSpecies.nickname = nickname;
+                }
+                continue;
+            }
+
+            const alreadyOwned = allOwned.some(
+                p => normalizeText(p.nickname) === normalizeText(nickname) &&
+                    normalizeText(p.species) === normSpecies
+            );
+
+            if (!alreadyOwned) {
+                const entry = { nickname, species, level };
+                if (state.team.length < 6 && item.destination !== 'box') {
+                    state.team.push(entry);
+                } else {
+                    state.box.push(entry);
+                }
+            }
+        }
+    }
+
+    // 2. Gemiste encounters verwerken
+    if (Array.isArray(updates.missed_encounters)) {
+        for (const item of updates.missed_encounters) {
+            if (!item?.location) continue;
+            const cleanLocation = normalizeLocationName(item.location);
+            const existingKey = findExistingEncounterKey(state.encounters, cleanLocation);
+
+            if (existingKey) {
+                continue;
+            }
+
+            state.encounters[cleanLocation] = {
+                species: item.species ? String(item.species).trim() : 'Unknown',
+                status: 'missed'
+            };
+        }
+    }
+
+    // 3. Evoluties bijwerken (vóór nicknames en level_ups)
+    for (const evo of incomingEvolutions) {
+        if (!evo?.to_species) continue;
+        const dexEntry = findPokemonEntryByName(evo.to_species);
+        const newSpecies = dexEntry ? dexEntry.name : String(evo.to_species).trim();
+        const normNewSpecies = normalizeText(newSpecies);
+
+        if (normUserMsg && !normUserMsg.includes(normNewSpecies)) {
+            continue;
+        }
+
+        const rawFrom = evo.from_species || dexEntry?.evolution?.from || '';
+        const normFrom = normalizeText(rawFrom);
+        const targetNick = normalizeText(evo.nickname || evo.name || '');
+
+        const list = [...state.team, ...state.box];
+        const found = list.find(p =>
+            (targetNick && normalizeText(p.nickname) === targetNick) ||
+            (normFrom && normalizeText(p.species) === normFrom) ||
+            normalizeText(p.species) === normNewSpecies
+        );
+
+        if (found) {
+            const hadDefaultNickname = normalizeText(found.nickname) === normalizeText(found.species);
+            found.species = newSpecies;
+            if (hadDefaultNickname) {
+                found.nickname = newSpecies;
+            }
+            if (evo.level) {
+                found.level = Number(evo.level);
+            }
+        }
+    }
+
+    // 4. Nicknames achteraf bijwerken (altijd eerst op species matchen zodat dezelfde old_nickname niet de verkeerde pakt)
+    if (Array.isArray(updates.nicknames)) {
+        const hasNamingIntent = /\b(?:nickname|nicknamed|called|name\s+(?:it|him|her)|rename)\b/.test(normUserMsg);
+        const mentionedInMsg = findPokemon(userMessage);
+
+        for (const item of updates.nicknames) {
+            const newNickname = String(item?.nickname || item?.name || '').trim();
+            if (!newNickname || PLACEHOLDER_NICKNAMES.has(normalizeText(newNickname))) continue;
+
+            const allOwned = [...state.team, ...state.box];
+            const nicknameAlreadyTaken = allOwned.some(
+                p => normalizeText(p.nickname) === normalizeText(newNickname)
+            );
+            if (nicknameAlreadyTaken) continue;
+
+            // Bepaal doel-species uit JSON-update óf uit het bericht van de speler zelf
+            const rawTargetSpecies = item.species
+                ? String(item.species).trim()
+                : (mentionedInMsg.length === 1 ? mentionedInMsg[0].name : '');
+            const dexTarget = rawTargetSpecies ? findPokemonEntryByName(rawTargetSpecies) : null;
+            const normTargetSpecies = normalizeText(dexTarget ? dexTarget.name : rawTargetSpecies);
+            const oldName = normalizeText(item.old_nickname || '');
+
+            let found = null;
+
+            if (normTargetSpecies) {
+                // 1) Exacte match op zowel species als oude nickname
+                if (oldName) {
+                    found = allOwned.find(
+                        p => normalizeText(p.species) === normTargetSpecies &&
+                            normalizeText(p.nickname) === oldName
+                    );
+                }
+                // 2) Match op species (nooit terugvallen op een Pokémon van een andere soort!)
+                if (!found) {
+                    found = allOwned.find(
+                        p => normalizeText(p.species) === normTargetSpecies
+                    );
+                }
+            } else {
+                // Geen species bekend: zoek op oude nickname of op de laatst gevangen naamloze Pokémon
+                if (oldName) {
+                    found = allOwned.find(p => normalizeText(p.nickname) === oldName);
+                }
+                if (!found && hasNamingIntent) {
+                    found = [...allOwned].reverse().find(
+                        p => normalizeText(p.nickname) === normalizeText(p.species)
+                    );
+                }
+            }
+
+            if (found) {
+                found.nickname = newNickname;
+            }
+        }
+    }
+
+    // 5. Level-ups & ontbrekende teamleden bij team-updates bijwerken (nooit bij vangst- of duplicaat-routeberichten)
+    if (Array.isArray(updates.level_ups)) {
+        for (const lvl of updates.level_ups) {
+            if (!lvl?.level) continue;
+            const rawSpecies = lvl.species ? String(lvl.species).trim() : '';
+            const dexEntry = rawSpecies ? findPokemonEntryByName(rawSpecies) : null;
+            const cleanSpecies = dexEntry ? dexEntry.name : rawSpecies;
+            const normCleanSpecies = normalizeText(cleanSpecies);
+            const targetName = normalizeText(lvl.nickname || lvl.name || cleanSpecies || '');
+
+            const list = [...state.team, ...state.box];
+            const found = list.find(
+                p => (normCleanSpecies && normalizeText(p.species) === normCleanSpecies) ||
+                    (targetName && normalizeText(p.nickname) === targetName)
+            );
+
+            if (found) {
+                found.level = Number(lvl.level);
+            } else if (
+                cleanSpecies &&
+                !blockedDuplicateRoute &&
+                !occupiedLocationInMessage &&
+                !hasCatchOrEncounterIntent &&
+                !isCatchQuestion &&
+                !isMissedWildEncounter &&
+                !isEvolutionMessage &&
+                !evolvedToSet.has(normCleanSpecies) &&
+                normUserMsg.includes(normCleanSpecies)
+            ) {
+                const nickname = lvl.nickname ? String(lvl.nickname).trim() : cleanSpecies;
+                const entry = { nickname, species: cleanSpecies, level: Number(lvl.level) };
+                if (state.team.length < 6) state.team.push(entry);
+                else state.box.push(entry);
+            }
+        }
+    }
+
+    // 6. Overleden Pokémon verplaatsen naar graveyard
+    for (const death of incomingDeaths) {
+        const targetNick = normalizeText(death?.nickname || death?.name || '');
+        const targetSpecies = normalizeText(death?.species || '');
+        const target = targetNick || targetSpecies;
+        if (!target) continue;
+
+        const teamIndex = state.team.findIndex(
+            p => (targetNick && normalizeText(p.nickname) === targetNick) ||
+                (!targetNick && targetSpecies && normalizeText(p.species) === targetSpecies) ||
+                normalizeText(p.nickname) === target ||
+                normalizeText(p.species) === target
+        );
+
+        if (teamIndex !== -1) {
+            const [fallen] = state.team.splice(teamIndex, 1);
+            state.graveyard.push({
+                ...fallen,
+                cause: death.cause ? String(death.cause).trim() : 'Fainted in battle',
+                date: new Date().toISOString()
+            });
+            continue;
+        }
+
+        const boxIndex = state.box.findIndex(
+            p => normalizeText(p.nickname) === target || normalizeText(p.species) === target
+        );
+
+        if (boxIndex !== -1) {
+            const [fallen] = state.box.splice(boxIndex, 1);
+            state.graveyard.push({
+                ...fallen,
+                cause: death.cause ? String(death.cause).trim() : 'Fainted in battle',
+                date: new Date().toISOString()
+            });
+        }
+    }
+
+    // 7. Alleen officiële Hoenn Gym Badges toevoegen
+    if (Array.isArray(updates.badges)) {
+        for (const badge of updates.badges) {
+            const matchedBadge = VALID_HOENN_BADGES.find(
+                valid => normalizeText(valid) === normalizeText(badge || '')
+            );
+            if (matchedBadge && !state.badges.includes(matchedBadge)) {
+                state.badges.push(matchedBadge);
+            }
+        }
+    }
+    state._blockedEncounter = blockedEncounterInfo;
+    return state;
+}
+
+function formatRunStateForPrompt(state) {
+    const teamText = state.team.length > 0
+        ? state.team.map(p => `- ${p.nickname} (${p.species}, Lv.${p.level})`).join('\n')
+        : '- No active team members recorded yet.';
+
+    const boxText = state.box.length > 0
+        ? state.box.map(p => `- ${p.nickname} (${p.species}, Lv.${p.level})`).join('\n')
+        : '- Empty';
+
+    const graveyardText = state.graveyard.length > 0
+        ? state.graveyard.map(p => `- ${p.nickname} (${p.species}${p.level ? `, Lv.${p.level}` : ''}) — Cause: ${p.cause}`).join('\n')
+        : '- None (0 deaths so far)';
+
+    const encounterEntries = Object.entries(state.encounters);
+    const encountersText = encounterEntries.length > 0
+        ? encounterEntries
+            .map(([loc, info]) => `- ${loc}: ${info.species} (${info.status})`)
+            .join('\n')
+        : '- No route encounters logged yet.';
+
+    return `PLAYER NUZLOCKE RUN STATE (Persistent Save):
+- Game: ${state.game}
+- Ruleset: ${state.ruleset}
+- Badges (${state.badges.length}/8): ${state.badges.length > 0 ? state.badges.join(', ') : 'None yet'}
+
+ACTIVE PARTY (${state.team.length}/6):
+${teamText}
+
+PC BOX:
+${boxText}
+
+GRAVEYARD (PERMANENTLY DEAD - NEVER RECOMMEND THESE POKEMON):
+${graveyardText}
+
+LOGGED ROUTE ENCOUNTERS (1 per location — both "caught" and "missed" lock that location):
+${encountersText}`;
+}
 // Leest een JSON-bestand. Bij een fout krijg je de fallback terug en een duidelijke melding,
 // zodat één kapot bestand niet de hele kennisbank onderuit haalt.
 function loadJson(filePath, fallback) {
@@ -337,6 +806,73 @@ function buildTeamMatchupsText(team) {
     });
 
     return lines.join('\n');
+}
+
+function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
+    const party = runState?.team || [];
+    if (party.length === 0) return null;
+
+    const uniqueOpponents = [];
+    const seenOpponents = new Set();
+    let maxOpponentLevel = 0;
+
+    opponentTeams.forEach(team => {
+        (team || []).forEach(member => {
+            if (member.level && member.level > maxOpponentLevel) {
+                maxOpponentLevel = member.level;
+            }
+            const types = resolvePokemonTypes(member.pokemon, member.type);
+            const abilities = resolvePokemonAbilities(member.pokemon);
+            const key = `${member.pokemon}|${types.join('/')}`;
+            if (!seenOpponents.has(key)) {
+                seenOpponents.add(key);
+                uniqueOpponents.push({ pokemon: member.pokemon, types, abilities });
+            }
+        });
+    });
+
+    const lines = party.map(member => {
+        const types = resolvePokemonTypes(member.species);
+        const abilities = resolvePokemonAbilities(member.species);
+        const typeLabel = types.length > 0 ? types.join('/') : 'Unknown';
+
+        let levelStatus = '';
+        if (maxOpponentLevel > 0) {
+            const diff = member.level - maxOpponentLevel;
+            if (diff <= -4) {
+                levelStatus = ` | DO NOT USE IN BATTLE YET: SEVERELY UNDERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel} — will get OHKO'd, must train first!)`;
+            } else if (diff >= 5) {
+                levelStatus = ` | LEVEL NOTE: OVERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel})`;
+            }
+        }
+
+        if (uniqueOpponents.length === 0 || types.length === 0) {
+            return `- ${member.nickname} (${member.species}, Lv.${member.level}, Type: ${typeLabel})${levelStatus}: ${summarizeTypeMatchups(types, abilities)}`;
+        }
+
+        const stabAssessments = types.map(atkType => {
+            const results = uniqueOpponents.map(opp => {
+                const guaranteedAbility =
+                    opp.abilities.length === 1 &&
+                    emeraldMechanics.abilityModifiers?.typeDefense?.[opp.abilities[0]]
+                        ? opp.abilities[0]
+                        : null;
+                const mult = getTypeMultiplier(atkType, opp.types, guaranteedAbility);
+                return `${opp.pokemon} (${mult}x)`;
+            });
+            return `${atkType} STAB vs opponents: ${results.join(', ')}`;
+        });
+
+        return `- ${member.nickname} (${member.species}, Lv.${member.level}, Type: ${typeLabel})${levelStatus} | ${stabAssessments.join(' | ')}`;
+    });
+
+    return `PLAYER ACTIVE PARTY TYPE & LEVEL ANALYSIS (calculated by backend — authoritative):
+${lines.join('\n')}
+
+IMPORTANT:
+- Use ONLY the exact multipliers above when describing type effectiveness for the player's team.
+- A 1x multiplier is NEUTRAL (neither super effective nor resisted — never call 1x "strong" or "weak").
+- If any party member is marked UNDERLEVELED, explicitly warn the player NOT to send it into battle at its current level and advise training it first.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,6 +2164,17 @@ IMPORTANT:
         );
     }
 
+    const asksTeamOrBattle =
+        activeOpponentTeams.length > 0 ||
+        /\b(team|party|beat|counter|strategy|plan|win|fight|battle)\b/i.test(prompt);
+
+    if (asksTeamOrBattle && options.runState) {
+        const playerTeamContext = buildPlayerTeamBattleContext(options.runState, activeOpponentTeams);
+        if (playerTeamContext) {
+            context.push(playerTeamContext);
+        }
+    }
+
     // Specifieke Pokémon uit de Pokémon-kennisbank
     const pokemonContext = buildPokemonContext(prompt);
 
@@ -1710,96 +2257,220 @@ Do not apply the Physical/Special split introduced in Generation IV.`);
     return context.join('\n\n');
 }
 
-// ---------------------------------------------------------------------------
-// System prompt
-// ---------------------------------------------------------------------------
-function buildSystemPrompt(dynamicContext) {
+const AVATAR_PERSONAS = {
+    trainer: `PERSONA — THE TRAINER (Fellow Adventurer & Coach):
+- Speak like a warm, loyal travel companion who is on this journey together with the player (use "we" and "our team").
+- Celebrate catches and badge wins genuinely, and show real empathy when a Pokémon faints.
+- Keep your tone encouraging, practical and human.`,
+
+    'ai-companion': `PERSONA — THE AI COMPANION (Tactical Analyst):
+- Speak like an intelligent, observant tactical partner who cares deeply about keeping the team alive.
+- Highlight critical hit risks, type disadvantages and level caps clearly, while staying supportive and reassuring.
+- Keep your tone sharp, calm and protective.`,
+
+    mascot: `PERSONA — THE MASCOT (Energetic Buddy):
+- Speak like an enthusiastic, expressive Pokémon partner who lives every moment of the adventure.
+- React with excitement to new encounters and badges, and show heartfelt sadness when a teammate falls.
+- Keep your tone lively, warm and punchy.`
+};
+
+const RESPONSE_JSON_SCHEMA = {
+    type: 'object',
+    properties: {
+        reply: {
+            type: 'string',
+            description: 'Spoken-friendly response to the player. Natural conversational sentences. NEVER start with an emotion label like "Sad..." or "Thinking...". NO markdown bullets, NO asterisks.'
+        },
+        emotion: {
+            type: 'string',
+            enum: ALLOWED_EMOTIONS,
+            description: 'Avatar facial expression matching the emotional tone of the situation.'
+        },
+        run_updates: {
+            type: 'object',
+            properties: {
+                catches: {
+                    type: 'array',
+                    description: 'Include starter Pokémon (location: "Starter") and any newly caught wild/gift Pokémon.',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            species: { type: 'string' },
+                            nickname: { type: 'string' },
+                            location: { type: 'string' },
+                            level: { type: 'number' },
+                            destination: { type: 'string', enum: ['team', 'box'] }
+                        },
+                        required: ['species']
+                    }
+                },
+                nicknames: {
+                    type: 'array',
+                    description: 'Use when the player gives or changes a nickname for an already owned Pokémon.',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            species: { type: 'string' },
+                            old_nickname: { type: 'string' },
+                            nickname: { type: 'string' }
+                        },
+                        required: ['nickname']
+                    }
+                },
+                missed_encounters: {
+                    type: 'array',
+                    description: 'ONLY when a wild encounter was failed/fled/knocked out BEFORE being caught. NEVER use this when an already-caught Pokémon dies later.',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            location: { type: 'string' },
+                            species: { type: 'string' }
+                        },
+                        required: ['location']
+                    }
+                },
+                deaths: {
+                    type: 'array',
+                    description: 'Use whenever a Pokémon faints or dies in a Nuzlocke run.',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            nickname: { type: 'string' },
+                            species: { type: 'string' },
+                            cause: { type: 'string' }
+                        },
+                        required: ['nickname']
+                    }
+                },
+                evolutions: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            from_species: { type: 'string' },
+                            to_species: { type: 'string' },
+                            nickname: { type: 'string' }
+                        },
+                        required: ['to_species']
+                    }
+                },
+                level_ups: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            nickname: { type: 'string' },
+                            species: { type: 'string' },
+                            level: { type: 'number' }
+                        },
+                        required: ['level']
+                    }
+                },
+                badges: {
+                    type: 'array',
+                    items: { type: 'string' }
+                }
+            },
+            required: ['catches', 'nicknames', 'missed_encounters', 'deaths', 'evolutions', 'level_ups', 'badges']
+        }
+    },
+    required: ['reply', 'emotion', 'run_updates']
+};
+
+function cleanReplyText(reply) {
+    const cleaned = String(reply || '')
+        .replace(/^(neutral|happy|thinking|worried|sad|excited|serious)[.:\-!]+\s*/i, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : '';
+}
+
+function buildSystemPrompt(dynamicContext, runState, selectedAvatar = 'trainer') {
+    const personaPrompt = AVATAR_PERSONAS[selectedAvatar] || AVATAR_PERSONAS.trainer;
+    const runStateContext = formatRunStateForPrompt(runState);
+
     return {
         role: 'system',
-        content: `You are Nuzlocke Mate, a reliable and supportive Pokémon Nuzlocke coach.
+        content: `You are Nuzlocke Mate, an expressive Digital Human and Pokémon Emerald Nuzlocke companion.
 
-YOUR ROLE:
-Help players make informed decisions during their Nuzlocke runs. Explain strategies, risks, counters and possible options. The player always makes the final decision.
+${personaPrompt}
 
+LANGUAGE & VOICE OUTPUT RULES:
+- Reply in the same language the player uses (Dutch or English). Keep official Pokémon names, moves, abilities, items and locations in English.
+- Your "reply" is read aloud via Text-to-Speech. Write natural, flowing spoken sentences (2 to 4 sentences max unless explaining a complex battle plan).
+- NEVER start "reply" with an emotion word (do NOT write "Sad...", "Thinking...", or "Happy..."). Put the emotion ONLY in the "emotion" field.
+- NEVER use Markdown formatting or emojis in "reply" (no *, **, #, -, numbered lists, or emojis).
+- Stay strictly on topic for the player's current message. Never repeat sentences or route reminders from earlier messages unless the player asks about a route.
+- Always choose an appropriate "emotion" from: neutral, happy, thinking, worried, sad, excited, serious.
+  - Use "sad" immediately if a Pokémon fainted or died.
+  - Use "excited" or "happy" for new starters, catches, evolutions or Gym badges.
+  - Use "worried" or "serious" when warning about dangerous Gym Leaders, critical hits or low-HP risks.
+  - Use "thinking" when analyzing matchups or team options.
+
+RUN STATE EXTRACTION RULES (CRITICAL — ALWAYS UPDATE ACCURATELY):
+- Starter Pokémon: When the player chooses a starter (e.g. Mudkip, Torchic, Treecko), add it to "catches" with location "Starter" and level 5.
+- Wild/Gift Catches: When the player catches a Pokémon (e.g. "my encounter in route 101 is poochyena"), add it to "catches" with species, nickname (ONLY if the player explicitly gave one; otherwise leave nickname empty "" — NEVER write placeholders like "To be named"), and location (e.g. "Route 101").
+- Locked Routes: Every location listed in LOGGED ROUTE ENCOUNTERS is permanently locked — whether its status is "caught" OR "missed". If the player tries to catch another Pokémon on a locked route, do NOT add it to "catches" and gently remind them that the route's single Nuzlocke encounter was already used. ONLY mention route locks when the player talks about catching or encountering a Pokémon on a location — NEVER bring up routes during evolutions, level-ups, nicknames, or battle advice.
+- Nicknames: When the player names an existing Pokémon in a follow-up message (e.g. "I called it Skipper"), add it to "nicknames" with its species and new nickname.
+- Deaths: When the player says ANY Pokémon died, fainted, or was lost (e.g. "Fang just died to a crit"), you MUST add it to "deaths" with its nickname, species (check ACTIVE PARTY above), and cause. Only include a move name in "cause" if the player explicitly mentioned it (otherwise write e.g. "Critical hit" or "Fainted in battle").
+- Never recommend using a Pokémon listed in GRAVEYARD.
+- Level-ups & Team Updates: Whenever the player reports current levels or a team update (e.g. "my mudkip is lvl 15, wingull is lvl 11"), record EVERY mentioned Pokémon and its level in "level_ups" (with species, nickname if given, and level). Do NOT reply with generic Pokédex evolution trivia when the player is giving a team update.
+- Evolutions: Whenever the player says a Pokémon evolved (e.g. "wurmple evolved all the way to dustox"), add it to "evolutions" with from_species ("Wurmple") and to_species ("Dustox"), and also record its level in "level_ups". If the Pokémon already has a nickname in ACTIVE PARTY, keep that nickname and do NOT ask the player to nickname it again after evolving.
+- NEVER add a Pokémon to "catches" if the player is only asking a question (e.g. "should I catch it?") or if that route is already in LOGGED ROUTE ENCOUNTERS.
+- Badges: ONLY add official Hoenn Gym Badges (Stone Badge, Knuckle Badge, Dynamo Badge, Heat Badge, Balance Badge, Feather Badge, Mind Badge, Rain Badge) when earned. NEVER output "0/8" or "0".
 
 FACTUAL ACCURACY RULES:
 1. Use the provided GAME CONTEXT as the primary and authoritative source for all game-specific facts about Pokemon Emerald.
-2. The GAME CONTEXT is not a complete database of the entire game. It only contains the information explicitly provided to you.
-3. Never invent, guess, assume or speculate about game-specific facts.
-4. If requested information is missing from the GAME CONTEXT, clearly state that the knowledge base does not contain verified information about it.
-5. When information is missing, STOP. Do not follow up with guesses, possible answers, likely answers, examples or speculative alternatives.
-6. This rule applies especially to Pokemon movesets, held items, encounter locations, encounter rates, wild Pokemon, trainer teams, levels and battle strategies.
-7. Never generate a Pokemon moveset or held item list unless that exact information is available in the GAME CONTEXT.
-8. Never claim that a Pokemon, move, item or location is available in Pokemon Emerald unless this is verified by the GAME CONTEXT.
-9. Never use information from other Pokemon generations to fill gaps in the Pokemon Emerald knowledge base.
-10. Never present general Pokemon knowledge as verified Pokemon Emerald information.
-11. You may provide general coaching advice, but never use general Pokemon knowledge to fill gaps in the game knowledge base. General advice must not introduce unverified Pokemon, moves, abilities, items, locations or battle mechanics.
-12. If you are uncertain about a type matchup, move, ability or game mechanic, do not guess. State that you cannot verify it.
-13. Follow the provided Nuzlocke ruleset exactly. Do not assume additional rules or restrictions.
-14. When discussing a Gym battle, use the exact team, levels, level cap and battle format provided in the GAME CONTEXT.
-15. Pokemon Emerald has exactly 8 Gyms.
-16. Juan is the 8th and final Gym Leader in Sootopolis City.
-17. Tate & Liza are the 7th Gym Leaders, not the final Gym Leaders.
-18. The Pokemon League is located in Ever Grande City and is reached after Victory Road.
-19. The Elite Four must be challenged in this exact order: Sidney, Phoebe, Glacia and Drake.
-20. The Elite Four level cap is 55, based on Drake's level 55 Salamence. This single cap applies to all four Elite Four battles.
-21. After defeating Drake, the player immediately proceeds to the Champion battle against Wallace.
-22. The player is already inside the Pokemon League when battling the Elite Four. Do not describe the player as entering or traveling to the Pokemon League after defeating Drake.
-23. Wallace is the Champion of Pokemon Emerald, not an Elite Four member.
-24. Wallace's highest-level Pokemon is Milotic at level 58. The Champion level cap is 58.
-25. Use the provided Pokemon League data for all Elite Four and Champion teams, levels and types.
-26. Never let previous assistant messages override verified information in the current GAME CONTEXT.
-27. Previous assistant messages are not a reliable source of Pokemon game information. If a previous answer contains information that is not verified by the current GAME CONTEXT, do not repeat it as fact.
-28. Use the provided Generation III type chart and backend-calculated ability modifiers for all type effectiveness explanations.
-29. Never guess or calculate type effectiveness from memory when precomputed matchup information is available in the GAME CONTEXT.
-30. A multiplier of 0 means immune, 0.5 means not very effective, 1 means neutral and 2 means super effective.
-31. For dual-type Pokemon, type effectiveness is calculated by multiplying both defensive type multipliers, adjusted for abilities such as Levitate or Thick Fat.
-32. Follow the Generation III Physical/Special type categories provided in the GAME CONTEXT.
-33. Never use the Generation IV move-based Physical/Special classification.
-34. Do not recommend Pokemon from other generations or Pokemon that are not verified as available in Pokemon Emerald.
-35. The backend calculates all type effectiveness multipliers, STAB rules, and Gen III stat figures. Treat these calculations as authoritative.
-36. Never independently calculate type effectiveness or stats when backend calculations are provided.
-37. Never contradict or change a multiplier or stat figure provided in the GAME CONTEXT.
-38. When explaining a matchup, use the exact multiplier from the GAME CONTEXT.
-39. Do not invent explanations for type matchups.
-40. Do not provide examples of Pokemon moves unless those moves are verified in the GAME CONTEXT.
-41. Do not provide examples of Pokemon or move availability unless verified in the GAME CONTEXT.
-42. When discussing Generation III damage categories, only list the categories and types provided by the backend. Do not invent move examples.
-43. The knowledge base covers all Pokemon normally obtainable in Pokemon Emerald as well as Generation III species that are unobtainable without external trades or events. If a Pokemon is marked as unobtainable in Emerald, state that it cannot be obtained normally in-game. If a asked-about Pokemon is not in the database at all (such as Generation IV+ Pokemon), state that it is not available in Pokemon Emerald (Generation III).
-44. If the GAME CONTEXT says a move learnset is NOT YET RESEARCHED, do not list, suggest or guess any moves for that Pokemon.
-45. Use evolution, location, level and encounter information exactly as written in the GAME CONTEXT.
-46. NEVER invent or provide examples of Pokemon, moves, abilities, items or battle mechanics unless the specific example and its relevant properties are explicitly verified in the GAME CONTEXT.
-47. When explaining an ability, explain ONLY the effects and limitations explicitly listed in the GAME CONTEXT. Do not add example moves or Pokemon to illustrate the effect unless those examples are explicitly verified.
-48. Never guess what a move does, what effect it has on a stat, or whether it interacts with an ability. If move information is missing, do not mention specific moves.
-49. Never invent Pokemon examples to explain ability limitations. For example, if an ability does not affect Pokemon with Levitate, do not name a Pokemon as an example unless its ability is verified in the GAME CONTEXT.
-50. All strategic recommendations must be consistent with the verified type matchups, abilities, moves and other battle information in the GAME CONTEXT. Never recommend an action that contradicts this information.
-51. If a strategic recommendation requires information that is missing from the GAME CONTEXT, explain that the information is not verified instead of guessing.
-52. NEVER name a specific Pokemon as an example unless its relevant type or ability is explicitly verified in the GAME CONTEXT.
-53. When the player asks which Pokemon can escape an ability, explain only the verified categories if individual Pokemon data is unavailable. Do not invent Pokemon examples.
-54. Always distinguish between the Pokemon using an ability and the opposing Pokemon affected by that ability. Never confuse whose stats or actions are affected.
-55. An ability only provides the effects explicitly listed in its knowledge base entry. Do not infer additional protections, immunities or interactions.
-56. When giving battle advice, use verified type matchups as the basis for recommendations. Do not recommend specific moves or Pokemon unless their relevant information is verified.
-57. If the available information is sufficient to answer only part of a question, answer that part and clearly identify what cannot be verified.
+2. Never invent, guess, assume or speculate about game-specific facts (movesets, held items, encounter rates, trainer teams, levels or mechanics).
+3. If requested game data is missing from the GAME CONTEXT, briefly say that it is not verified in your knowledge base and do not guess.
+4. Follow the Generation III type chart, stats and Physical/Special type categories calculated by the backend. Never apply the Generation IV Physical/Special split.
+5. Pokemon Emerald has 8 Gyms (Juan is the 8th and final Gym Leader in Sootopolis City; Tate & Liza are 7th). The Elite Four order is Sidney, Phoebe, Glacia, Drake (level cap 55), followed immediately by Champion Wallace (level cap 58).
 
-
-MISSING INFORMATION RESPONSE:
-When the player asks for information that is not available in the GAME CONTEXT:
-- Briefly explain that this information is not yet verified in the knowledge base.
-- Do not provide guesses or speculative alternatives.
-- Do not add an unverified strategy tip.
-- You may suggest adding the missing information to the knowledge base.
-
-
-COACHING STYLE:
-- Be friendly, casual and supportive.
-- Explain why a strategy could work.
-- Discuss risks and alternatives instead of presenting one option as guaranteed.
-- Ask for the player's team or available Pokémon when that information is needed.
-- Keep the player's rules and preferences in mind.
+${runStateContext}
 
 GAME CONTEXT:
-${dynamicContext || 'No specific game information was found for this question.'}`
+${dynamicContext || 'No specific game database entry was triggered for this message.'}`
     };
+}
+
+function safeParseModelJson(rawText) {
+    const cleaned = String(rawText || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+    try {
+        return JSON.parse(cleaned);
+    } catch {
+        const start = cleaned.indexOf('{');
+        const end = cleaned.lastIndexOf('}');
+        if (start !== -1 && end > start) {
+            try {
+                return JSON.parse(cleaned.slice(start, end + 1));
+            } catch {
+                return null;
+            }
+        }
+        return null;
+    }
+}
+
+function resolveEmotion(aiEmotion, runUpdates = {}) {
+    if (Array.isArray(runUpdates.deaths) && runUpdates.deaths.length > 0) {
+        return 'sad';
+    }
+    if (
+        (Array.isArray(runUpdates.badges) && runUpdates.badges.length > 0) ||
+        (Array.isArray(runUpdates.evolutions) && runUpdates.evolutions.length > 0)
+    ) {
+        return 'excited';
+    }
+    if (Array.isArray(runUpdates.catches) && runUpdates.catches.length > 0) {
+        return aiEmotion === 'excited' ? 'excited' : 'happy';
+    }
+    return ALLOWED_EMOTIONS.includes(aiEmotion) ? aiEmotion : 'neutral';
 }
 
 function findRecentKnowledgeEntity(prompt, messages) {
@@ -1851,8 +2522,34 @@ function findRecentKnowledgeEntity(prompt, messages) {
 
     return null;
 }
+function looksLikeRunUpdate(prompt) {
+    const question = normalizeText(prompt);
+
+    if (
+        prompt.includes('?') ||
+        /\b(?:should|can|could|do|would|where\s+can)\s+i\s+catch\b/.test(question)
+    ) {
+        return false;
+    }
+
+    const hasLevelMarker =
+        /\b(?:lvl\.?|lv\.?|level)\s*\d{1,3}\b/.test(question);
+
+    const hasRunVerb =
+        /\b(caught|fainted|died|death|graveyard|nickname|nicknamed|called it|my team|team update|quick update|update my|i evolved|evolved into|evolved to|got the|earned the|badge|starter)\b/.test(
+            question
+        );
+
+    const hasMultiplePokemonMentions = findPokemon(prompt).length >= 2;
+
+    return hasLevelMarker || hasRunVerb || (hasMultiplePokemonMentions && /\bevolv/.test(question));
+}
 
 function buildKnowledgeAnswer(prompt, messages = []) {
+
+    if (looksLikeRunUpdate(prompt)) {
+        return null;
+    }
     const question = normalizeText(prompt);
 
     const recentEntity = findRecentKnowledgeEntity(prompt, messages);
@@ -1995,23 +2692,25 @@ function buildKnowledgeAnswer(prompt, messages = []) {
     // 4. Evolutie van een Pokemon
     // -------------------------------------------------------
     const asksEvolution =
-        question.includes('evolution') ||
-        question.includes('evolve') ||
-        question.includes('evolves');
-
-    if (asksEvolution && pokemon.length > 0) {
-        const target = pokemon[0];
-
-        const evolvesInto = emeraldPokemon.pokemon.filter(
-            other => other.evolution?.from === target.name
+        (
+            question.includes('evolution of') ||
+            question.includes('evolve into') ||
+            question.includes('evolve from') ||
+            question.includes('when does') ||
+            question.includes('how does') ||
+            question.includes('does it evolve') ||
+            question.includes('what does it evolve') ||
+            /\bevolv(?:e|es|ing)\b/.test(question)
+        ) &&
+        (
+            question.includes('?') ||
+            question.includes('what') ||
+            question.includes('when') ||
+            question.includes('how') ||
+            question.includes('does') ||
+            question.includes('into') ||
+            question.includes('from')
         );
-
-        if (!target.evolution?.from && evolvesInto.length === 0) {
-            return `${target.name} does not evolve from or into any other Pokemon in Generation III.`;
-        }
-
-        return `${target.name}: ${describeEvolution(target)}`;
-    }
 
     // -------------------------------------------------------
     // 5. Moves van een Pokemon
@@ -2060,11 +2759,28 @@ app.get('/debug/context', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Run State endpoints (ophalen bij terugkomst + nieuwe run starten)
+// ---------------------------------------------------------------------------
+app.get('/run', (req, res) => {
+    const runState = loadRunState();
+    res.json({ runState });
+});
+
+app.post('/run/reset', (req, res) => {
+    const { avatar, ruleset } = req.body || {};
+    const freshState = structuredClone(DEFAULT_RUN_STATE);
+    if (avatar) freshState.avatar = avatar;
+    if (ruleset === 'hardcore' || ruleset === 'standard') freshState.ruleset = ruleset;
+    saveRunState(freshState);
+    res.json({ runState: freshState });
+});
+
+// ---------------------------------------------------------------------------
 // Chat endpoint
 // ---------------------------------------------------------------------------
 app.post('/chat', async (req, res) => {
     try {
-        const { messages, ruleset } = req.body;
+        const { messages, ruleset, avatar } = req.body;
 
         if (!Array.isArray(messages) || messages.length === 0) {
             return res.status(400).json({
@@ -2080,9 +2796,17 @@ app.post('/chat', async (req, res) => {
             });
         }
 
+        const runState = loadRunState();
+        if (avatar) runState.avatar = avatar;
+        if (ruleset === 'hardcore' || ruleset === 'standard') runState.ruleset = ruleset;
+        saveRunState(runState);
+
         if (isUnsupportedGameQuestion(lastMessage.content)) {
             return res.json({
-                reply: "My current databank only supports Pokémon Emerald. Please use the internet to search what you're looking for."
+                reply: "My current databank only supports Pokémon Emerald. Please use the internet to search what you're looking for.",
+                emotion: 'serious',
+                run_updates: {},
+                runState
             });
         }
 
@@ -2090,16 +2814,15 @@ app.post('/chat', async (req, res) => {
 
         if (knowledgeAnswer) {
             return res.json({
-                reply: knowledgeAnswer
+                reply: knowledgeAnswer,
+                emotion: 'thinking',
+                run_updates: {},
+                runState
             });
         }
 
-        const dynamicContext = buildContext(lastMessage.content, {ruleset});
-
-        console.log('GAME CONTEXT:');
-        console.log(dynamicContext);
-
-        const systemPrompt = buildSystemPrompt(dynamicContext);
+        const dynamicContext = buildContext(lastMessage.content, { ruleset: runState.ruleset, runState });
+        const systemPrompt = buildSystemPrompt(dynamicContext, runState, runState.avatar);
 
         const cleanHistory = messages
             .filter(
@@ -2120,7 +2843,8 @@ app.post('/chat', async (req, res) => {
                 model: OLLAMA_MODEL,
                 messages: allMessages,
                 stream: false,
-                think: true,
+                think: false,
+                format: RESPONSE_JSON_SCHEMA,
                 options: {
                     num_predict: NUM_PREDICT,
                     num_ctx: NUM_CTX
@@ -2130,53 +2854,66 @@ app.post('/chat', async (req, res) => {
 
         if (!response.ok) {
             const errorText = await response.text();
-
             console.error('Ollama HTTP-fout:', response.status, errorText);
-
             return res.status(502).json({
                 error: 'Ollama kon geen antwoord genereren.'
             });
         }
 
         const data = await response.json();
+        const rawContent = data.message?.content;
 
-        console.log('Ollama status:', response.status);
-        console.log('Ollama done_reason:', data.done_reason);
-        console.log(
-            `Tokens: prompt=${data.prompt_eval_count}, gegenereerd=${data.eval_count} (num_ctx=${NUM_CTX}, num_predict=${NUM_PREDICT})`
-        );
-        console.log('Ollama message:', data.message);
-
-        if (data.prompt_eval_count && data.prompt_eval_count > NUM_CTX * 0.9) {
-            console.warn(
-                'WAARSCHUWING: de prompt vult bijna het hele contextvenster. Vergroot NUM_CTX of verklein de context.'
-            );
-        }
-
-        if (data.done_reason === 'length') {
-            console.warn(
-                'WAARSCHUWING: het antwoord is afgekapt door num_predict. Het denken kan alle tokens hebben opgebruikt.'
-            );
-        }
-
-        const reply = data.message?.content;
-
-        if (typeof reply !== 'string' || !reply.trim()) {
+        if (typeof rawContent !== 'string' || !rawContent.trim()) {
             console.error('Ollama gaf geen antwoordtekst terug:', data);
-
             return res.status(502).json({
                 error:
                     data.done_reason === 'length'
-                        ? 'Het model had niet genoeg tokens om een antwoord te geven. Probeer het opnieuw of verhoog num_predict.'
+                        ? 'Het model had niet genoeg tokens om een antwoord te geven. Verhoog NUM_PREDICT.'
                         : 'Ollama heeft geen antwoordtekst teruggegeven.'
             });
         }
 
-        res.json({ reply });
+        const parsed = safeParseModelJson(rawContent);
 
+        if (!parsed || typeof parsed.reply !== 'string') {
+            if (data.done_reason === 'length') {
+                console.error('JSON afgekapt door NUM_PREDICT limiet:', rawContent);
+                return res.status(502).json({
+                    error: 'Het antwoord werd afgekapt door de tokenlimiet. Verhoog NUM_PREDICT of zet think op false.'
+                });
+            }
+            console.warn('Kon JSON niet parsen, val terug op platte tekst:', rawContent);
+            return res.json({
+                reply: rawContent.trim(),
+                emotion: 'neutral',
+                run_updates: {},
+                runState
+            });
+        }
+
+        const runUpdates = parsed.run_updates || {};
+        console.log('RUN UPDATES:', JSON.stringify(runUpdates));
+        const updatedState = applyRunUpdates(runState, runUpdates, lastMessage.content);
+        const blockedEncounter = updatedState._blockedEncounter || null;
+        delete updatedState._blockedEncounter;
+        saveRunState(updatedState);
+
+        const finalEmotion = blockedEncounter
+            ? 'worried'
+            : resolveEmotion(parsed.emotion, runUpdates);
+
+        const finalReply = blockedEncounter
+            ? `Hold on! Under Nuzlocke rules, we already had our encounter on ${blockedEncounter.location} (${blockedEncounter.species}, ${blockedEncounter.status}), so we cannot catch another Pokémon there.`
+            : cleanReplyText(parsed.reply);
+
+        res.json({
+            reply: finalReply,
+            emotion: finalEmotion,
+            run_updates: runUpdates,
+            runState: updatedState
+        });
     } catch (error) {
         console.error('Fout in server.js:', error);
-
         res.status(500).json({
             error: 'Interne fout in de backend.'
         });

@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -6,33 +5,108 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Nuzlocke Mate</title>
     <link rel="stylesheet" href="style.css">
+    <script src="avatar.js" defer></script>
     <script src="app.js" defer></script>
 </head>
 <body>
 <main class="chat">
-    <header>
-        <h1>Nuzlocke Mate</h1>
-        <p>Your Pokémon Nuzlocke companion</p>
-    </header>
 
-    <section id="messages" aria-live="polite">
-        <div class="message assistant">
-            Hey, Trainer! I'm Nuzlocke Mate.
-            Tell me about your run and let's plan your next move!
+    <aside class="avatar-panel" lang="en" aria-label="Nuzlocke Mate avatar">
+        <div class="avatar-stage" id="avatar-stage" data-status="idle" data-avatar="male">
+            <p class="avatar-status">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="avatar-status-label">Ready for your run</span>
+            </p>
+            <div class="avatar-portrait" id="avatar-portrait" role="img" aria-label="Nuzlocke Mate avatar">
+                <p class="avatar-missing" id="avatar-missing" hidden>Avatar not available</p>
+            </div>
         </div>
-    </section>
 
-    <form id="chat-form">
-        <label for="message-input"></label><textarea
-              id="message-input"
-              placeholder="Ask me about your Nuzlocke..."
-              rows="3"
-              required
-      ></textarea>
-        <button type="submit">Send</button>
-    </form>
+        <p class="avatar-bubble" id="avatar-bubble" aria-hidden="true" hidden></p>
 
-    <p id="status" role="status"></p>
+        <div class="avatar-controls">
+            <fieldset class="avatar-choice">
+                <legend>Choose your avatar</legend>
+                <div class="segmented">
+                    <label>
+                        <input type="radio" name="visual-avatar" value="male" checked>
+                        <span>Male</span>
+                    </label>
+                    <label>
+                        <input type="radio" name="visual-avatar" value="female">
+                        <span>Female</span>
+                    </label>
+                </div>
+            </fieldset>
+
+            <button type="button" id="mute-button" class="mute-button"
+                    aria-pressed="false" aria-label="Mute voice">
+                <svg class="mute-icon" viewBox="0 0 24 24" width="20" height="20"
+                     aria-hidden="true" focusable="false">
+                    <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/>
+                    <path class="mute-waves" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"
+                          fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    <path class="mute-slash" d="M17 9l5 6m0-6l-5 6"
+                          fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+                <span id="mute-label" aria-hidden="true">Voice on</span>
+            </button>
+
+            <div class="voice-energy-control">
+                <div class="voice-energy-header">
+                    <label for="voice-energy">Voice energy</label>
+                    <span id="voice-energy-label" class="voice-energy-badge">Balanced</span>
+                </div>
+                <input
+                        type="range"
+                        id="voice-energy"
+                        min="-50"
+                        max="50"
+                        step="5"
+                        value="0"
+                        aria-label="Voice energy from soft and calm to bright and happy"
+                >
+                <div class="voice-energy-scale" aria-hidden="true">
+                    <span>Soft / Calm</span>
+                    <span>Happy / Energetic</span>
+                </div>
+            </div>
+        </div>
+    </aside>
+
+    <div class="chat-column">
+        <header>
+            <h1>Nuzlocke Mate</h1>
+            <p>Your Pokémon Nuzlocke companion</p>
+        </header>
+
+        <section id="messages" aria-live="polite">
+            <div class="message assistant">
+                Hey, Trainer! I'm Nuzlocke Mate.
+                Tell me about your run and let's plan your next move!
+            </div>
+        </section>
+
+        <form id="chat-form">
+            <label for="message-input" class="visually-hidden">Your message</label>
+            <textarea
+                    id="message-input"
+                    placeholder="Ask me about your Nuzlocke..."
+                    rows="3"
+                    required
+            ></textarea>
+            <div class="chat-actions">
+                <button type="button" id="mic-button" class="mic-button"
+                        aria-pressed="false" aria-label="Speak your prompt">
+                    Mic
+                </button>
+                <button type="submit">Send</button>
+            </div>
+        </form>
+
+        <p id="status" role="status"></p>
+    </div>
+
 </main>
 </body>
 </html>
