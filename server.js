@@ -102,8 +102,8 @@ function loadRunState() {
             ...structuredClone(DEFAULT_RUN_STATE),
             ...saved,
             badges: cleanBadges,
-            team: Array.isArray(saved.team) ? saved.team : [],
-            box: Array.isArray(saved.box) ? saved.box : [],
+            team: Array.isArray(saved.team) ? saved.team.map(p => ({ moves: [], ...p })) : [],
+            box: Array.isArray(saved.box) ? saved.box.map(p => ({ moves: [], ...p })) : [],
             encounters: saved.encounters && typeof saved.encounters === 'object' ? saved.encounters : {},
             graveyard: Array.isArray(saved.graveyard) ? saved.graveyard : []
         };
@@ -153,12 +153,22 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
         (userMessage.includes('?') || /\b(?:should|can|could|do|would)\s+i\s+catch\b/.test(normUserMsg)) &&
         !/\bcaught\b/.test(normUserMsg);
 
+    const isQuestionMessage =
+        userMessage.includes('?') ||
+        /^\s*(?:how|what|which|should|can|could|where|when|why)\b/.test(normUserMsg);
+
     const isMissedWildEncounter =
         /\b(?:fled|flee|ran away|escaped|got away|knocked out|ko'?d|killed|missed|failed)\b/.test(normUserMsg) &&
         !/\bcaught\b/.test(normUserMsg);
 
     const hasCatchOrEncounterIntent =
         /\b(?:caught|catch|encounter|starter)\b/.test(normUserMsg);
+
+    const normMsgForMoves = normMoveName(userMessage);
+    const mentionsMoveNames = emeraldMoveDetails.moves.some(m =>
+        new RegExp(`\\b${escapeRegExp(normMoveName(m.name))}\\b`).test(normMsgForMoves)
+    );
+    const isMovesMessage = mentionsMoveNames && !hasCatchOrEncounterIntent;
 
     const occupiedLocationInMessage = findMentionedOccupiedLocation(userMessage, state.encounters);
     let blockedDuplicateRoute = false;
@@ -185,7 +195,7 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
     const isEvolutionMessage = /\bevolv(?:ed|es|ing)\b/.test(normUserMsg);
 
     // 1. Nieuwe vangsten & starters verwerken (nooit bij een vraag, gemiste encounter of al bezette route)
-    if (Array.isArray(updates.catches) && !isCatchQuestion && !isMissedWildEncounter) {
+    if (Array.isArray(updates.catches) && !isCatchQuestion && !isMissedWildEncounter && !isMovesMessage) {
         for (const item of updates.catches) {
             if (!item?.species) continue;
 
@@ -382,6 +392,7 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
     if (Array.isArray(updates.level_ups)) {
         for (const lvl of updates.level_ups) {
             if (!lvl?.level) continue;
+            if (isQuestionMessage || !new RegExp(`\\b${Number(lvl.level)}\\b`).test(normUserMsg)) continue;
             const rawSpecies = lvl.species ? String(lvl.species).trim() : '';
             const dexEntry = rawSpecies ? findPokemonEntryByName(rawSpecies) : null;
             const cleanSpecies = dexEntry ? dexEntry.name : rawSpecies;
@@ -453,15 +464,63 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
         }
     }
 
-    // 7. Alleen officiële Hoenn Gym Badges toevoegen
-    if (Array.isArray(updates.badges)) {
+    // 7. Alleen officiële Hoenn Gym Badges, en alleen als de speler zegt dat hij ze verdiend heeft
+    if (Array.isArray(updates.badges) && !isQuestionMessage) {
+        const earnedVerb = /\b(?:beat|beaten|defeated|won|earned|got|received|obtained|finally|verslagen|gewonnen|gekregen)\b/.test(normUserMsg);
+        const futureTalk = /\b(?:before|going to|gonna|want to|about to|will|plan|planning|need to|should)\b/.test(normUserMsg);
+
         for (const badge of updates.badges) {
             const matchedBadge = VALID_HOENN_BADGES.find(
                 valid => normalizeText(valid) === normalizeText(badge || '')
             );
-            if (matchedBadge && !state.badges.includes(matchedBadge)) {
+            if (!matchedBadge || state.badges.includes(matchedBadge)) continue;
+
+            const gym = emeraldGyms.gyms.find(
+                g => normalizeText(g.badge || '') === normalizeText(matchedBadge)
+            );
+            const leaderNames = gym
+                ? normalizeText(gym.leader).split(/\s*&\s*/)
+                : [];
+            const mentionsBadgeOrLeader =
+                normUserMsg.includes(normalizeText(matchedBadge)) ||
+                leaderNames.some(n => n && new RegExp(`\\b${escapeRegExp(n)}\\b`).test(normUserMsg));
+
+            if (earnedVerb && !futureTalk && mentionsBadgeOrLeader) {
                 state.badges.push(matchedBadge);
             }
+        }
+    }
+    // 8. Bekende moves van eigen Pokémon: alleen als de speler ze zelf noemt, nooit bij een vraag
+    if (Array.isArray(updates.moves_updates) && !isQuestionMessage) {
+        const normMsgMoves = normMoveName(userMessage);
+        const isLearnMessage = /\b(?:learned|learnt|taught|now knows?)\b/.test(normUserMsg);
+
+        for (const item of updates.moves_updates) {
+            const target = normalizeText(item?.nickname || item?.species || '');
+            if (!target) continue;
+
+            const pokemon = [...state.team, ...state.box].find(
+                p => normalizeText(p.nickname) === target || normalizeText(p.species) === target
+            );
+            if (!pokemon) continue;
+
+            // De Pokémon moet in het bericht van de speler staan
+            if (!normUserMsg.includes(normalizeText(pokemon.nickname)) &&
+                !normUserMsg.includes(normalizeText(pokemon.species))) continue;
+
+            // Alleen echte Gen III moves die letterlijk in het bericht staan
+            const verified = [];
+            for (const rawMove of Array.isArray(item.moves) ? item.moves : []) {
+                const detail = findMoveDetail(rawMove);
+                if (!detail) continue;
+                const inMessage = new RegExp(`\\b${escapeRegExp(normMoveName(detail.name))}\\b`).test(normMsgMoves);
+                if (inMessage && !verified.includes(detail.name)) verified.push(detail.name);
+            }
+            if (verified.length === 0) continue;
+
+            // "learned X" voegt toe, een complete lijst vervangt de oude
+            const merged = [...(pokemon.moves || []).filter(m => !verified.includes(m)), ...verified];
+            pokemon.moves = (isLearnMessage ? merged : verified).slice(-4);
         }
     }
     state._blockedEncounter = blockedEncounterInfo;
@@ -469,12 +528,15 @@ function applyRunUpdates(state, updates = {}, userMessage = '') {
 }
 
 function formatRunStateForPrompt(state) {
+    const fmtMember = p =>
+        `- ${p.nickname} (${p.species}, Lv.${p.level}) | Known moves: ${(p.moves || []).length > 0 ? p.moves.join(', ') : 'NOT RECORDED'}`;
+
     const teamText = state.team.length > 0
-        ? state.team.map(p => `- ${p.nickname} (${p.species}, Lv.${p.level})`).join('\n')
+        ? state.team.map(fmtMember).join('\n')
         : '- No active team members recorded yet.';
 
     const boxText = state.box.length > 0
-        ? state.box.map(p => `- ${p.nickname} (${p.species}, Lv.${p.level})`).join('\n')
+        ? state.box.map(fmtMember).join('\n')
         : '- Empty';
 
     const graveyardText = state.graveyard.length > 0
@@ -606,6 +668,17 @@ function normalizeText(text) {
 
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Move-namen vergelijken zonder streepjes/hoofdletters ("Double-Edge" = "double edge")
+function normMoveName(text) {
+    return normalizeText(text).replace(/['-]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function findMoveDetail(rawName) {
+    const key = normMoveName(rawName);
+    if (!key) return null;
+    return emeraldMoveDetails.moves.find(m => normMoveName(m.name) === key) || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -873,13 +946,91 @@ function buildTeamMatchupsText(team) {
 
     return lines.join('\n');
 }
+function describeKnownMoves(member, opponents = [], guaranteedFn = () => null) {
+    const known = (member.moves || []).map(findMoveDetail).filter(Boolean);
+    if (known.length === 0) {
+        return 'Known moves: NOT RECORDED (do not name any move for this Pokemon)';
+    }
+
+    const list = known
+        .map(m => `${m.name} (${m.type}${m.power ? `, power ${m.power}` : ', status move'})`)
+        .join(', ');
+
+    const effective = [];
+    known.filter(m => m.power).forEach(m => {
+        opponents.forEach(opp => {
+            const mult = getTypeMultiplier(m.type, opp.types, guaranteedFn(opp.abilities));
+            if (mult >= 2) effective.push(`${m.name} vs ${opp.pokemon} (${mult}x)`);
+        });
+    });
+
+    return `Known moves: ${list}${effective.length > 0 ? ` | Super effective: ${effective.join(', ')}` : ''}`;
+}
+
+const TYPE_BLOCKED_STATUS_MOVES = new Set([
+    'thunder wave', // Electric -> geblokkeerd door Ground-types
+    'glare',        // Normal -> in Gen II & Gen III geblokkeerd door Ghost-types (pas vanaf Gen IV niet meer)
+    'toxic',        // Poison -> geblokkeerd door Steel-types
+    'poisonpowder', // Poison -> geblokkeerd door Steel-types
+    'poison powder',
+    'poison gas'    // Poison -> geblokkeerd door Steel-types
+]);
+
+function describeImmuneOpponentMoves(types, guaranteedAbility, opponents) {
+    const immune = [];
+    opponents.forEach(opp => {
+        (opp.moves || []).forEach(moveName => {
+            const detail = findMoveDetail(moveName);
+            if (!detail || !detail.type) return;
+            const blockedByType = detail.power || TYPE_BLOCKED_STATUS_MOVES.has(normMoveName(detail.name));
+            if (!blockedByType) return;
+            if (getTypeMultiplier(detail.type, types, guaranteedAbility) === 0) {
+                const label = `${detail.name} (${opp.pokemon})`;
+                if (!immune.includes(label)) immune.push(label);
+            }
+        });
+    });
+    return immune;
+}
+
+function describeThreateningOpponentMoves(types, guaranteedAbility, opponents) {
+    const threats = [];
+    opponents.forEach(opp => {
+        (opp.moves || []).forEach(moveName => {
+            const detail = findMoveDetail(moveName);
+            if (!detail || !detail.type) return;
+
+            const mult = getTypeMultiplier(detail.type, types, guaranteedAbility);
+            if (mult === 0) return; // Immuun -> nooit een dreiging
+
+            const normName = normMoveName(detail.name);
+            const isHighPower = (detail.power || 0) >= 80;
+            const isSuperEffective = (detail.power || 0) > 0 && mult >= 2;
+            const isDangerousStatus = [
+                'thunder wave', 'supersonic', 'confuse ray', 'swagger',
+                'toxic', 'hypnosis', 'sleep powder', 'spore', 'glare', 'will o wisp'
+            ].includes(normName);
+
+            if (isSuperEffective || isHighPower || isDangerousStatus) {
+                const reason = isSuperEffective
+                    ? `${mult}x super effective`
+                    : isHighPower
+                        ? `${detail.power} power`
+                        : 'status';
+                const label = `${opp.pokemon}'s ${detail.name} (${reason})`;
+                if (!threats.includes(label)) threats.push(label);
+            }
+        });
+    });
+    return threats;
+}
 
 function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
     const party = runState?.team || [];
     if (party.length === 0) return null;
 
-    const uniqueOpponents = [];
-    const seenOpponents = new Set();
+    const opponents = [];
+    const seen = new Set();
     let maxOpponentLevel = 0;
 
     opponentTeams.forEach(team => {
@@ -887,15 +1038,31 @@ function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
             if (member.level && member.level > maxOpponentLevel) {
                 maxOpponentLevel = member.level;
             }
+
             const types = resolvePokemonTypes(member.pokemon, member.type);
             const abilities = resolvePokemonAbilities(member.pokemon);
             const key = `${member.pokemon}|${types.join('/')}`;
-            if (!seenOpponents.has(key)) {
-                seenOpponents.add(key);
-                uniqueOpponents.push({ pokemon: member.pokemon, types, abilities });
-            }
+            if (seen.has(key)) return;
+            seen.add(key);
+
+            // Aanvalstypes van de tegenstander: types van zijn schadelijke moves, anders zijn eigen types
+            const moveTypes = new Set();
+            (member.moves || []).forEach(moveName => {
+                const detail = emeraldMoveDetails.moves.find(
+                    m => normalizeText(m.name) === normalizeText(moveName)
+                );
+                if (detail?.power && detail.type) moveTypes.add(detail.type);
+            });
+            const attackTypes = moveTypes.size > 0 ? [...moveTypes] : types;
+
+            opponents.push({ pokemon: member.pokemon, types, abilities, attackTypes, moves: member.moves || [] });
         });
     });
+
+    const guaranteed = abilities =>
+        abilities.length === 1 && emeraldMechanics.abilityModifiers?.typeDefense?.[abilities[0]]
+            ? abilities[0]
+            : null;
 
     const playerRosterSummary = party
         .map(m => `${m.nickname} (${m.species}, Lv.${m.level})`)
@@ -904,48 +1071,59 @@ function buildPlayerTeamBattleContext(runState, opponentTeams = []) {
     const lines = party.map(member => {
         const types = resolvePokemonTypes(member.species);
         const abilities = resolvePokemonAbilities(member.species);
-        const typeLabel = types.length > 0 ? types.join('/') : 'Unknown';
+        const header = `- ${member.nickname} (${member.species}, Lv.${member.level}, Type: ${types.join('/') || 'Unknown'})`;
 
-        let levelStatus = '';
-        if (maxOpponentLevel > 0) {
-            const diff = member.level - maxOpponentLevel;
-            if (diff <= -4) {
-                levelStatus = ` | DO NOT USE IN BATTLE YET: SEVERELY UNDERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel} — will get OHKO'd, must train first!)`;
-            } else if (diff >= 5) {
-                levelStatus = ` | LEVEL ADVANTAGE: OVERLEVELED (Lv.${member.level} vs opponent ace Lv.${maxOpponentLevel} — easily outlevels the opponent's team)`;
-            }
+        if (opponents.length === 0 || types.length === 0) {
+            return `${header}: ${summarizeTypeMatchups(types, abilities)} | ${describeKnownMoves(member)}`;
         }
 
-        if (uniqueOpponents.length === 0 || types.length === 0) {
-            return `- ${member.nickname} (${member.species}, Lv.${member.level}, Type: ${typeLabel})${levelStatus}: ${summarizeTypeMatchups(types, abilities)}`;
-        }
+        const advantage = [];
+        const disadvantage = [];
 
-        const stabAssessments = types.map(atkType => {
-            const results = uniqueOpponents.map(opp => {
-                const guaranteedAbility =
-                    opp.abilities.length === 1 &&
-                    emeraldMechanics.abilityModifiers?.typeDefense?.[opp.abilities[0]]
-                        ? opp.abilities[0]
-                        : null;
-                const mult = getTypeMultiplier(atkType, opp.types, guaranteedAbility);
-                return `${opp.pokemon} (${mult}x)`;
-            });
-            return `${atkType} STAB vs opponents: ${results.join(', ')}`;
+        opponents.forEach(opp => {
+            const offense = Math.max(...types.map(t => getTypeMultiplier(t, opp.types, guaranteed(opp.abilities))));
+            const defense = Math.max(...opp.attackTypes.map(t => getTypeMultiplier(t, types, guaranteed(abilities))));
+
+            if (defense >= 2 && offense < 2) disadvantage.push(opp.pokemon);
+            else if (offense >= 2 && defense <= 1) advantage.push(opp.pokemon);
         });
 
-        return `- ${member.nickname} (${member.species}, Lv.${member.level}, Type: ${typeLabel})${levelStatus} | ${stabAssessments.join(' | ')}`;
+        const diff = maxOpponentLevel > 0 ? member.level - maxOpponentLevel : 0;
+        const typeBad = disadvantage.length > 0 && advantage.length === 0;
+        let verdict;
+        if (diff >= 5) verdict = 'STRONG PICK (wins on level alone, NOT because of typing)';
+        else if (diff < -5 || (diff <= -4 && advantage.length === 0)) {
+            verdict = typeBad
+                ? `DO NOT USE (underleveled AND type disadvantage vs ${disadvantage.join(', ')}; training does not fix this matchup)`
+                : 'DO NOT USE YET (underleveled, train first)';
+        }
+        else if (advantage.length > 0 && disadvantage.length === 0) verdict = 'RECOMMENDED (type advantage)';
+        else if (disadvantage.length > 0 && advantage.length === 0) verdict = 'RISKY (type disadvantage)';
+        else verdict = 'OK as backup';
+
+        const immune = describeImmuneOpponentMoves(types, guaranteed(abilities), opponents);
+        const threats = describeThreateningOpponentMoves(types, guaranteed(abilities), opponents);
+        const immuneText = immune.length > 0 ? ` | COMPLETELY IMMUNE TO (0 damage/no effect): ${immune.join(', ')}` : '';
+        const threatText = threats.length > 0 ? ` | REAL THREATS TO WATCH OUT FOR: ${threats.join(', ')}` : '';
+
+        return `${header} | VERDICT: ${verdict} | Type advantage vs: ${advantage.join(', ') || 'none'} | Type disadvantage vs: ${disadvantage.join(', ') || 'none'} | ${describeKnownMoves(member, opponents, guaranteed)}${immuneText}${threatText}`;
     });
 
-    return `PLAYER ACTIVE PARTY TYPE & LEVEL ANALYSIS (calculated by backend — authoritative):
+    return `PLAYER ACTIVE PARTY ANALYSIS (calculated by backend — authoritative):
 PLAYER'S OWN TEAM (the ONLY Pokemon the player owns): ${playerRosterSummary}
+Opponent highest level: ${maxOpponentLevel || 'unknown'}
 
 ${lines.join('\n')}
 
 IMPORTANT:
-- ONLY recommend using or training Pokemon from PLAYER'S OWN TEAM listed above. NEVER tell the player to train or use the opponent's Pokemon!
-- Use ONLY the exact multipliers above when describing type effectiveness for the player's team.
-- A 1x multiplier is NEUTRAL (neither super effective nor resisted — never call 1x "strong" or "weak").
-- If any party member is marked UNDERLEVELED, explicitly warn the player NOT to send it into battle at its current level and advise training it first.`;
+- ONLY recommend Pokemon from PLAYER'S OWN TEAM. NEVER tell the player to use or train the opponent's Pokemon.
+- Base your advice ONLY on the VERDICT labels above and never contradict them: lead with STRONG PICK or RECOMMENDED Pokemon, mention RISKY ones as a warning, and tell the player to keep every Pokemon whose VERDICT starts with DO NOT USE out of the fight.
+- Only suggest training a Pokemon if its VERDICT says "train first". If it says DO NOT USE with a type disadvantage, call it a bad matchup for this fight and do not suggest training it for this fight.
+- For "watch out for", ONLY pick a move listed under "REAL THREATS TO WATCH OUT FOR" for the lead or backup Pokemon. NEVER warn that a Pokemon can be hit or affected by anything under "COMPLETELY IMMUNE TO" (for example, Ground-types like Skipper cannot be hit or paralyzed by Electric moves such as Thunder Wave, though non-Ground backups like Onion can).
+- A 1x multiplier is NEUTRAL (never call it "strong" or "weak").
+- Only claim a type advantage when the line says "Type advantage vs: ..." with names. Otherwise do not mention typing as a reason.
+- Only mention moves of the player's Pokemon that appear under "Known moves". If it says NOT RECORDED, name no moves for that Pokemon. You may briefly ask the player which moves it knows.
+- You may freely mention the OPPONENT's moves from the opponent data.`
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,7 +2296,7 @@ Gym: ${foundGym.number}
 Leader: ${foundGym.leader}
 Location: ${foundGym.location}
 Type: ${foundGym.type.join(', ')}
-Badge: ${foundGym.badge}
+Badge reward (NOT yet owned, only given after winning): ${foundGym.badge}
 ${capLabel}: ${foundGym.level_cap}
 Battle format: ${foundGym.battle_format}
 Trainer items: ${formatTrainerItems(foundGym.trainer_items)}
@@ -2446,9 +2624,22 @@ const RESPONSE_JSON_SCHEMA = {
                 badges: {
                     type: 'array',
                     items: { type: 'string' }
+                },
+                moves_updates: {
+                    type: 'array',
+                    description: 'ONLY when the player states which moves one of their Pokémon knows or just learned. Never fill this from questions or from your own advice.',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            nickname: { type: 'string' },
+                            species: { type: 'string' },
+                            moves: { type: 'array', items: { type: 'string' } }
+                        },
+                        required: ['moves']
+                    }
                 }
             },
-            required: ['catches', 'nicknames', 'missed_encounters', 'deaths', 'evolutions', 'level_ups', 'badges']
+            required: ['catches', 'nicknames', 'missed_encounters', 'deaths', 'evolutions', 'level_ups', 'badges', 'moves_updates']
         }
     },
     required: ['reply', 'emotion', 'run_updates']
@@ -2496,6 +2687,14 @@ RUN STATE EXTRACTION RULES (CRITICAL — ALWAYS UPDATE ACCURATELY):
 - Evolutions: Whenever the player says a Pokémon evolved (e.g. "wurmple evolved all the way to dustox"), add it to "evolutions" with from_species ("Wurmple") and to_species ("Dustox"), and also record its level in "level_ups". If the Pokémon already has a nickname in ACTIVE PARTY, keep that nickname and do NOT ask the player to nickname it again after evolving.
 - NEVER add a Pokémon to "catches" if the player is only asking a question (e.g. "should I catch it?") or if that route is already in LOGGED ROUTE ENCOUNTERS.
 - Badges: ONLY add official Hoenn Gym Badges (Stone Badge, Knuckle Badge, Dynamo Badge, Heat Badge, Balance Badge, Feather Badge, Mind Badge, Rain Badge) when earned. NEVER output "0/8" or "0".
+- NEVER add a badge when the player asks a question or plans a battle. Only add a badge when the player explicitly says they won or received it. If unsure, leave "badges" empty.
+- Moves: When the player states which moves a Pokémon knows or learned (e.g. "Skipper knows Surf, Mud Shot and Tackle"), add them to "moves_updates" with the nickname and the exact move names. NEVER add moves from questions, advice or your own suggestions.
+
+BATTLE ADVICE RULES:
+- When the player asks how to beat a Gym Leader, Elite Four member, Champion or boss, answer in 4 to 6 spoken sentences: first who should lead and why, then a backup, then which party members to keep out and why, and finally one specific opposing Pokémon or dangerous move to watch out for from the GAME CONTEXT (such as Self-Destruct, Supersonic or Sonic Boom).
+- Follow the VERDICT labels in the party analysis internally, but NEVER say the literal uppercase words "STRONG PICK", "RECOMMENDED", "RISKY" or "DO NOT USE" out loud in your spoken reply.
+- Only call a specific move or single type super effective when listed under "Super effective" (for example, Mud Shot is Ground-type and super effective, not Water-type).
+- Never suggest, name or assume moves for the player's own Pokémon unless they are listed under "Known moves" in the party analysis. Do not use your own knowledge of what a Pokémon can learn. If the moves are NOT RECORDED, base the plan on levels and types only, and end with one short sentence asking which moves the Pokémon knows.
 
 FACTUAL ACCURACY RULES:
 1. Use the provided GAME CONTEXT as the primary and authoritative source for all game-specific facts about Pokemon Emerald.
@@ -2832,7 +3031,7 @@ app.get('/debug/context', (req, res) => {
         question,
         ruleset: ruleset || 'standard',
         unsupportedGame: unsupported,
-        context: unsupported ? null : buildContext(question, { ruleset })
+        context: unsupported ? null : buildContext(question, { ruleset, runState: loadRunState() })
     });
 });
 
